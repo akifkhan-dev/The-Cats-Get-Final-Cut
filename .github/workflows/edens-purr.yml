@@ -1,0 +1,46 @@
+name: Refresh Eden's Purr
+on:
+  schedule:
+    - cron: '0 18 * * *' # 23:30 Asia/Kolkata
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/edens-purr.yml'
+      - '.github/refresh.py'
+permissions:
+  contents: write
+  pages: write
+concurrency:
+  group: edens-purr-refresh
+  cancel-in-progress: false
+jobs:
+  update:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch and validate channel snapshot
+        env:
+          YOUTUBE_API_KEY: ${{ secrets.YOUTUBE_API_KEY }}
+        run: python3 .github/refresh.py
+      - name: Check the gallery and game before publishing
+        run: |
+          node --check story.js
+          node --check clips.js
+          node .github/check.cjs
+      - name: Save validated changes
+        run: |
+          git add -- clips.js index.html thumbs/
+          if ! git diff --cached --quiet; then
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git commit -m "Refresh Eden's Purr from YouTube"
+            git push origin HEAD:main
+          fi
+      # A GITHUB_TOKEN push alone does not trigger branch-based Pages.
+      - name: Request GitHub Pages build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api --method POST "repos/$GITHUB_REPOSITORY/pages/builds" --silent
