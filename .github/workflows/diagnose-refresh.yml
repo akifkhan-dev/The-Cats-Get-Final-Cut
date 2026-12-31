@@ -1,0 +1,70 @@
+name: Diagnose recap refresh (read only)
+on:
+  push:
+    branches: ['diagnostic/refresh-2026-12-31']
+    paths: ['.github/workflows/diagnose-refresh.yml']
+permissions:
+  contents: read
+jobs:
+  diagnose:
+    if: github.ref == 'refs/heads/diagnostic/refresh-2026-12-31'
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check channel and upload-list consistency without publishing
+        env:
+          YOUTUBE_API_KEY: ${{ secrets.YOUTUBE_API_KEY }}
+        run: |
+          python3 - <<'PY'
+          import json, runpy, time
+          from pathlib import Path
+          from collections import Counter
+
+          module = runpy.run_path('.github/refresh.py')
+          youtube = module['youtube']
+          uploads = module['uploads']
+          channel_id = module['CHANNEL']
+          prior = json.loads(Path('clips.js').read_text().split('const clips=', 1)[1].strip().rstrip(';'))
+          known = {row[0] for row in prior}
+          def channel():
+              value, = youtube('channels', part='statistics,contentDetails', id=channel_id)['items']
+              return value
+          def details(ids):
+              got = {}
+              for i in range(0, len(ids), 50):
+                  batch = youtube('videos', part='status', id=','.join(ids[i:i+50]), maxResults=50)
+                  got.update({v['id']:v.get('status',{}).get('privacyStatus','unknown') for v in batch['items']})
+              return got
+          for attempt in range(2):
+              before = channel()
+              ids = uploads(before['contentDetails']['relatedPlaylists']['uploads'])
+              after = channel()
+              listed = set(ids)
+              missing = sorted(known-listed)
+              inspect = details(ids)
+              missing_details = details(missing)
+              total = int(before['statistics']['videoCount'])
+              subs = int(before['statistics']['subscriberCount'])
+              summary = {
+                'sample':attempt+1,
+                'public_channel_count_before':total,
+                'public_channel_count_after':int(after['statistics']['videoCount']),
+                'unique_upload_playlist_ids':len(listed),
+                'prior_quiz_ids_missing':len(missing),
+                'missing_prior_ids':missing,
+                'prior_missing_ids_still_returned_by_videos_api':missing_details,
+                'listed_ids_with_no_videos_api_result':len(listed-inspect.keys()),
+                'listed_video_privacy_counts':dict(Counter(inspect.values())),
+                'subscriber_count_positive':subs>0,
+                'guard_count_matches':total==len(ids),
+                'guard_prior_ids_present':not missing
+              }
+              print(json.dumps(summary, sort_keys=True), flush=True)
+              if total==len(ids) and not missing and subs>0:
+                  break
+              if attempt==0:
+                  time.sleep(10)
+          PY
