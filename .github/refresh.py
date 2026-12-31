@@ -13,6 +13,9 @@ from zoneinfo import ZoneInfo
 
 CHANNEL = 'UCsUFWuPbA8p0LBQ5e5OeArA'
 IST = ZoneInfo('Asia/Kolkata')
+# Owner-approved exclusion: confirmed unavailable on 2026-12-31.
+# Keep all other previously published Shorts subject to the completeness guard.
+EXCLUDED_SHORTS = frozenset({'1vLS2pQ6Y5A'})
 
 
 def fetch(url, api=False):
@@ -65,13 +68,18 @@ def refresh():
     file = Path('clips.js')
     prev = file.read_text()
     old = json.loads(prev.split('const clips=', 1)[1].strip().rstrip(';'))
-    known = {c[0] for c in old}
+    known = {c[0] for c in old} - EXCLUDED_SHORTS
     channel, = youtube('channels', part='statistics,contentDetails', id=CHANNEL)['items']
     stats = channel['statistics']
     total, subs = int(stats['videoCount']), int(stats['subscriberCount'])
     ids = uploads(channel['contentDetails']['relatedPlaylists']['uploads'])
-    if total != len(ids) or not known.issubset(ids) or subs <= 0:
-        raise ValueError('Incomplete channel or missing previously published Shorts')
+    if total != len(ids):
+        raise ValueError(f'Channel count mismatch: {total} public videos, {len(ids)} uploads listed')
+    if subs <= 0:
+        raise ValueError('Nonpositive subscriber count')
+    missing = known - set(ids)
+    if missing:
+        raise ValueError('Previously published Shorts missing from uploads: ' + ', '.join(sorted(missing)))
     videos = {}
     for i in range(0, len(ids), 50):
         batch = youtube('videos', part='snippet,statistics,contentDetails',
@@ -88,6 +96,8 @@ def refresh():
         if when.year > 2026:
             continue
         count += 1
+        if vid in EXCLUDED_SHORTS:
+            continue
         dest = Path('thumbs', vid+'.jpg')
         if vid not in known:
             # Public video metadata has no isShort field. Keep the existing
