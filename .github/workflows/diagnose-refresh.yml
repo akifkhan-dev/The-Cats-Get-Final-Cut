@@ -1,4 +1,4 @@
-name: Diagnose recap refresh (read only)
+name: Preflight recap repair (no publishing)
 on:
   push:
     branches: ['diagnostic/refresh-2026-12-31']
@@ -6,65 +6,77 @@ on:
 permissions:
   contents: read
 jobs:
-  diagnose:
+  preflight:
     if: github.ref == 'refs/heads/diagnostic/refresh-2026-12-31'
     runs-on: ubuntu-latest
-    timeout-minutes: 6
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Check channel and upload-list consistency without publishing
+      - name: Verify approved exclusion and intact completeness guards
+        run: |
+          python3 - <<'PY'
+          import json, os, runpy, tempfile
+          from pathlib import Path
+          root = Path.cwd()
+          refresh = runpy.run_path(str(root / '.github/refresh.py'))['refresh']
+          g = refresh.__globals__
+          keep = 'A1234567890'
+          excluded = '1vLS2pQ6Y5A'
+          other = 'B1234567890'
+          def trial(previous, actual, total, subs, expected=None):
+              with tempfile.TemporaryDirectory() as tmp:
+                  os.chdir(tmp)
+                  try:
+                      source = 'const stats={};\nconst clips=' + json.dumps([[v,'title','10 views'] for v in previous]) + ';\n'
+                      Path('clips.js').write_text(source)
+                      Path('index.html').write_text('clips.js?v=abcdef')
+                      def yt(resource, **args):
+                          if resource == 'channels':
+                              return {'items':[{'statistics':{'videoCount':total,'subscriberCount':subs},'contentDetails':{'relatedPlaylists':{'uploads':'playlist'}}}]}
+                          if resource == 'videos':
+                              return {'items':[{'id':v,'snippet':{'publishedAt':'2026-12-24T00:00:00Z','title':'title'},'statistics':{'viewCount':11}} for v in actual]}
+                          raise AssertionError(resource)
+                      g['youtube'] = yt
+                      g['uploads'] = lambda _: actual
+                      try:
+                          refresh()
+                      except ValueError as exc:
+                          assert expected and expected in str(exc), str(exc)
+                          assert Path('clips.js').read_text() == source
+                          assert Path('index.html').read_text() == 'clips.js?v=abcdef'
+                          return
+                      assert expected is None
+                      output = Path('clips.js').read_text()
+                      rows = json.loads(output.split('const clips=',1)[1].strip().rstrip(';'))
+                      assert [r[0] for r in rows] == [keep]
+                  finally:
+                      os.chdir(root)
+          trial([keep,excluded],[keep],1,500)
+          trial([keep,excluded],[keep,excluded],2,500)
+          trial([keep,excluded,other],[keep],1,500,'Previously published Shorts missing')
+          trial([keep,excluded],[keep],2,500,'Channel count mismatch')
+          trial([keep,excluded],[keep],1,0,'Nonpositive subscriber count')
+          print('Five exclusion and guard regression checks passed')
+          PY
+      - name: Fetch and validate actual snapshot in the temporary checkout
         env:
           YOUTUBE_API_KEY: ${{ secrets.YOUTUBE_API_KEY }}
         run: |
+          cp clips.js /tmp/previous-recap.js
+          python3 .github/refresh.py
+          node --check story.js
+          node --check clips.js
+          node .github/check.cjs
           python3 - <<'PY'
-          import json, runpy, time
+          import json
           from pathlib import Path
-          from collections import Counter
-
-          module = runpy.run_path('.github/refresh.py')
-          youtube = module['youtube']
-          uploads = module['uploads']
-          channel_id = module['CHANNEL']
-          prior = json.loads(Path('clips.js').read_text().split('const clips=', 1)[1].strip().rstrip(';'))
-          known = {row[0] for row in prior}
-          def channel():
-              value, = youtube('channels', part='statistics,contentDetails', id=channel_id)['items']
-              return value
-          def details(ids):
-              got = {}
-              for i in range(0, len(ids), 50):
-                  batch = youtube('videos', part='status', id=','.join(ids[i:i+50]), maxResults=50)
-                  got.update({v['id']:v.get('status',{}).get('privacyStatus','unknown') for v in batch['items']})
-              return got
-          for attempt in range(2):
-              before = channel()
-              ids = uploads(before['contentDetails']['relatedPlaylists']['uploads'])
-              after = channel()
-              listed = set(ids)
-              missing = sorted(known-listed)
-              inspect = details(ids)
-              missing_details = details(missing)
-              total = int(before['statistics']['videoCount'])
-              subs = int(before['statistics']['subscriberCount'])
-              summary = {
-                'sample':attempt+1,
-                'public_channel_count_before':total,
-                'public_channel_count_after':int(after['statistics']['videoCount']),
-                'unique_upload_playlist_ids':len(listed),
-                'prior_quiz_ids_missing':len(missing),
-                'missing_prior_ids':missing,
-                'prior_missing_ids_still_returned_by_videos_api':missing_details,
-                'listed_ids_with_no_videos_api_result':len(listed-inspect.keys()),
-                'listed_video_privacy_counts':dict(Counter(inspect.values())),
-                'subscriber_count_positive':subs>0,
-                'guard_count_matches':total==len(ids),
-                'guard_prior_ids_present':not missing
-              }
-              print(json.dumps(summary, sort_keys=True), flush=True)
-              if total==len(ids) and not missing and subs>0:
-                  break
-              if attempt==0:
-                  time.sleep(10)
+          def parse(path):
+              return json.loads(Path(path).read_text().split('const clips=',1)[1].strip().rstrip(';'))
+          before={row[0] for row in parse('/tmp/previous-recap.js')}
+          after={row[0] for row in parse('clips.js')}
+          assert before-after == {'1vLS2pQ6Y5A'}, before-after
+          print('Exactly the confirmed unavailable Short was removed; new eligible quiz clips:',len(after-before))
           PY
+          git diff --stat
